@@ -1,0 +1,1001 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>VERSIONER — Smart File Versioning &amp; Metadata Injector</title>
+
+<!-- ===== CDN LIBRARIES =====
+     pdf-lib          : reading / writing PDF metadata (Info dictionary) and low-level
+                         access to page content streams (used for our own lightweight
+                         text-extraction routine — pdf-lib itself has no text-extraction API).
+     JSZip            : unzip / re-zip .docx packages (OOXML files are just zip archives)
+                         so we can read word/document.xml and write docProps/custom.xml.
+     diff-match-patch : Google's diff engine, used underneath a word-level tokenizer to
+                         compute the Diff Score.
+-->
+<script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
+<script src="https://unpkg.com/jszip@3.10.1/dist/jszip.min.js"></script>
+<script src="https://unpkg.com/diff-match-patch@1.0.5/index.js"></script>
+
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
+
+<style>
+  :root{
+    --bg:        #121212;
+    --panel:     #191919;
+    --panel-2:   #1f1f1f;
+    --border:    #2b2b2b;
+    --border-lt: #363636;
+    --text:      #e7e5e0;
+    --text-dim:  #8a8a85;
+    --text-faint:#5c5c58;
+    --amber:     #f5a623;
+    --amber-dim: #a9741c;
+    --danger:    #d9634a;
+    --ok:        #7fae6e;
+    --radius:    3px;
+  }
+
+  * { box-sizing:border-box; }
+
+  html,body{
+    margin:0; padding:0;
+    background:var(--bg);
+    color:var(--text);
+    font-family:'DM Mono', ui-monospace, monospace;
+    -webkit-font-smoothing:antialiased;
+  }
+
+  body{
+    min-height:100vh;
+    display:flex;
+    justify-content:center;
+    padding:48px 20px 80px;
+  }
+
+  a{ color:var(--amber); }
+
+  .wrap{ width:100%; max-width:920px; }
+
+  /* ---------- header ---------- */
+  header{ margin-bottom:36px; }
+  .eyebrow{
+    font-size:11px;
+    letter-spacing:.18em;
+    color:var(--text-dim);
+    text-transform:uppercase;
+    margin-bottom:8px;
+  }
+  h1{
+    font-size:26px;
+    font-weight:500;
+    margin:0 0 10px;
+    letter-spacing:.01em;
+  }
+  h1 span{ color:var(--amber); }
+  .sub{
+    font-size:13px;
+    color:var(--text-dim);
+    line-height:1.6;
+    max-width:640px;
+  }
+
+  /* ---------- panel ---------- */
+  .panel{
+    background:var(--panel);
+    border:1px solid var(--border);
+    border-radius:var(--radius);
+    padding:24px;
+    margin-bottom:20px;
+  }
+  .panel-title{
+    font-size:11px;
+    letter-spacing:.14em;
+    text-transform:uppercase;
+    color:var(--text-dim);
+    margin-bottom:16px;
+    display:flex;
+    justify-content:space-between;
+    align-items:center;
+  }
+
+  /* ---------- dropzones ---------- */
+  .zones{
+    display:grid;
+    grid-template-columns:1fr 1fr;
+    gap:16px;
+  }
+  @media (max-width:640px){ .zones{ grid-template-columns:1fr; } }
+
+  .zone{
+    position:relative;
+    border:1px dashed var(--border-lt);
+    border-radius:var(--radius);
+    background:var(--panel-2);
+    padding:26px 16px;
+    text-align:center;
+    cursor:pointer;
+    transition:border-color .15s ease, background .15s ease;
+    min-height:150px;
+    display:flex;
+    flex-direction:column;
+    align-items:center;
+    justify-content:center;
+    gap:8px;
+  }
+  .zone:hover{ border-color:var(--amber-dim); }
+  .zone.drag{ border-color:var(--amber); background:#221c10; }
+  .zone.filled{ border-style:solid; border-color:var(--border-lt); }
+
+  .zone-label{
+    font-size:11px;
+    letter-spacing:.14em;
+    text-transform:uppercase;
+    color:var(--text-faint);
+  }
+  .zone-icon{ font-size:22px; color:var(--text-dim); }
+  .zone-filename{
+    font-size:13px;
+    color:var(--text);
+    word-break:break-all;
+    max-width:100%;
+  }
+  .zone-meta{ font-size:11px; color:var(--text-dim); }
+  .zone input[type="file"]{ display:none; }
+  .zone-clear{
+    position:absolute; top:8px; right:10px;
+    font-size:11px; color:var(--text-faint);
+    background:none; border:none; cursor:pointer;
+    font-family:inherit;
+  }
+  .zone-clear:hover{ color:var(--danger); }
+
+  /* ---------- buttons ---------- */
+  .btn{
+    font-family:inherit;
+    font-size:13px;
+    letter-spacing:.05em;
+    text-transform:uppercase;
+    padding:12px 20px;
+    border-radius:var(--radius);
+    border:1px solid var(--border-lt);
+    background:var(--panel-2);
+    color:var(--text);
+    cursor:pointer;
+    transition:border-color .15s ease, color .15s ease, background .15s ease;
+  }
+  .btn:hover:not(:disabled){ border-color:var(--amber-dim); color:var(--amber); }
+  .btn:disabled{ opacity:.35; cursor:not-allowed; }
+  .btn-primary{
+    background:var(--amber);
+    border-color:var(--amber);
+    color:#171310;
+    font-weight:500;
+  }
+  .btn-primary:hover:not(:disabled){ background:#ffbf4d; color:#171310; border-color:#ffbf4d; }
+  .btn-row{ display:flex; gap:12px; margin-top:20px; flex-wrap:wrap; }
+
+  /* ---------- results dashboard ---------- */
+  .results-grid{
+    display:grid;
+    grid-template-columns:1fr 1fr 1fr;
+    gap:1px;
+    background:var(--border);
+    border:1px solid var(--border);
+    border-radius:var(--radius);
+    overflow:hidden;
+  }
+  @media (max-width:640px){ .results-grid{ grid-template-columns:1fr; } }
+  .stat{
+    background:var(--panel-2);
+    padding:20px;
+  }
+  .stat-label{
+    font-size:10px;
+    letter-spacing:.14em;
+    text-transform:uppercase;
+    color:var(--text-dim);
+    margin-bottom:10px;
+  }
+  .stat-value{
+    font-size:28px;
+    color:var(--amber);
+    font-weight:500;
+  }
+  .stat-value.mono-sm{ font-size:20px; }
+  .stat-note{ font-size:11px; color:var(--text-faint); margin-top:6px; }
+
+  /* ---------- override controls ---------- */
+  .override{
+    display:flex;
+    gap:8px;
+    flex-wrap:wrap;
+    margin-top:18px;
+  }
+  .pill{
+    font-size:12px;
+    padding:9px 14px;
+    border:1px solid var(--border-lt);
+    border-radius:var(--radius);
+    color:var(--text-dim);
+    cursor:pointer;
+    background:var(--panel-2);
+    user-select:none;
+  }
+  .pill input{ display:none; }
+  .pill.active{
+    border-color:var(--amber);
+    color:var(--amber);
+  }
+
+  /* ---------- log ---------- */
+  .log{
+    font-size:12px;
+    line-height:1.7;
+    color:var(--text-dim);
+    max-height:220px;
+    overflow-y:auto;
+  }
+  .log .line{ display:flex; gap:10px; }
+  .log .tag{ color:var(--text-faint); flex-shrink:0; }
+  .log .msg.ok{ color:var(--ok); }
+  .log .msg.warn{ color:var(--amber); }
+  .log .msg.err{ color:var(--danger); }
+  .log-empty{ color:var(--text-faint); }
+
+  .hidden{ display:none !important; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <div class="eyebrow">Client-Side Utility · No Server, No Upload</div>
+    <h1>VERSION<span>ER</span></h1>
+    <div class="sub">
+      Drop an old and a new version of a .docx or .pdf file. VERSIONER diffs the text,
+      suggests a semantic version bump, writes it into a hidden custom metadata field,
+      and hands you back a cleanly renamed file — all inside your browser.
+    </div>
+  </header>
+
+  <!-- ===================== DROPZONES ===================== -->
+  <div class="panel">
+    <div class="panel-title">01 · Select Files</div>
+    <div class="zones">
+      <div class="zone" id="zoneOld">
+        <button class="zone-clear hidden" id="clearOld" title="Remove file">✕</button>
+        <div class="zone-icon">📄</div>
+        <div class="zone-label">Old Version</div>
+        <div class="zone-filename" id="nameOld">Drop .docx / .pdf or click to browse</div>
+        <div class="zone-meta" id="metaOld"></div>
+        <input type="file" id="fileOld" accept=".docx,.pdf" />
+      </div>
+      <div class="zone" id="zoneNew">
+        <button class="zone-clear hidden" id="clearNew" title="Remove file">✕</button>
+        <div class="zone-icon">📄</div>
+        <div class="zone-label">New Version</div>
+        <div class="zone-filename" id="nameNew">Drop .docx / .pdf or click to browse</div>
+        <div class="zone-meta" id="metaNew"></div>
+        <input type="file" id="fileNew" accept=".docx,.pdf" />
+      </div>
+    </div>
+
+    <div class="btn-row">
+      <button class="btn btn-primary" id="analyzeBtn" disabled>Analyze Files</button>
+    </div>
+  </div>
+
+  <!-- ===================== RESULTS ===================== -->
+  <div class="panel hidden" id="resultsPanel">
+    <div class="panel-title">02 · Results</div>
+    <div class="results-grid">
+      <div class="stat">
+        <div class="stat-label">Detected Old Version</div>
+        <div class="stat-value mono-sm" id="oldVersionOut">—</div>
+        <div class="stat-note" id="oldVersionNote"></div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Diff Score</div>
+        <div class="stat-value" id="diffScoreOut">—</div>
+        <div class="stat-note" id="diffScoreNote"></div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Suggested New Version</div>
+        <div class="stat-value mono-sm" id="suggestedVersionOut">—</div>
+        <div class="stat-note" id="suggestedVersionNote"></div>
+      </div>
+    </div>
+
+    <div class="panel-title" style="margin-top:22px;">Manual Override</div>
+    <div class="override" id="overrideGroup">
+      <label class="pill active" data-bump="auto"><input type="radio" name="bump" value="auto" checked>Auto</label>
+      <label class="pill" data-bump="patch"><input type="radio" name="bump" value="patch">Patch</label>
+      <label class="pill" data-bump="minor"><input type="radio" name="bump" value="minor">Minor</label>
+      <label class="pill" data-bump="major"><input type="radio" name="bump" value="major">Major</label>
+    </div>
+
+    <div class="btn-row">
+      <button class="btn btn-primary" id="downloadBtn" disabled>Inject Metadata &amp; Download</button>
+    </div>
+  </div>
+
+  <!-- ===================== LOG ===================== -->
+  <div class="panel">
+    <div class="panel-title">Log</div>
+    <div class="log" id="log"><div class="log-empty">Waiting for files…</div></div>
+  </div>
+
+</div>
+
+<script>
+(function(){
+  "use strict";
+
+  /* ============================================================
+     STATE
+     ============================================================ */
+  const state = {
+    old: { file:null, buffer:null, text:null, ext:null, version:null, versionInitialized:false },
+    new: { file:null, buffer:null, text:null, ext:null },
+    diffScore:null,
+    sizesEqual:null,
+    autoBump:null,        // 'patch' | 'minor' | 'major' | null (null = "no changes")
+    override:'auto',      // 'auto' | 'patch' | 'minor' | 'major'
+    suggestedVersion:null,
+    identical:false
+  };
+
+  /* ============================================================
+     LOGGING
+     ============================================================ */
+  const logEl = document.getElementById('log');
+  function log(msg, level){
+    if (logEl.querySelector('.log-empty')) logEl.innerHTML = '';
+    const line = document.createElement('div');
+    line.className = 'line';
+    const time = new Date().toLocaleTimeString();
+    line.innerHTML = `<span class="tag">${time}</span><span class="msg ${level||''}">${msg}</span>`;
+    logEl.appendChild(line);
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+
+  /* ============================================================
+     DROPZONE WIRING (shared helper for Old / New)
+     ============================================================ */
+  function wireZone(key, zoneId, inputId, nameId, metaId, clearId){
+    const zone = document.getElementById(zoneId);
+    const input = document.getElementById(inputId);
+    const nameEl = document.getElementById(nameId);
+    const metaEl = document.getElementById(metaId);
+    const clearBtn = document.getElementById(clearId);
+
+    function accept(file){
+      const ext = getExt(file.name);
+      if (ext !== 'docx' && ext !== 'pdf'){
+        log(`Rejected "${file.name}" — only .docx and .pdf are supported.`, 'err');
+        return;
+      }
+      state[key].file = file;
+      state[key].ext = ext;
+      state[key].buffer = null; // (re)computed lazily on Analyze
+      nameEl.textContent = file.name;
+      metaEl.textContent = `${ext.toUpperCase()} · ${formatBytes(file.size)}`;
+      zone.classList.add('filled');
+      clearBtn.classList.remove('hidden');
+      log(`Loaded ${key === 'old' ? 'Old' : 'New'} Version: "${file.name}" (${formatBytes(file.size)})`, 'ok');
+      refreshAnalyzeButton();
+      resetResults();
+    }
+
+    zone.addEventListener('click', (e) => { if (e.target !== clearBtn) input.click(); });
+    input.addEventListener('change', () => { if (input.files[0]) accept(input.files[0]); });
+
+    ['dragenter','dragover'].forEach(evt => zone.addEventListener(evt, (e) => {
+      e.preventDefault(); e.stopPropagation(); zone.classList.add('drag');
+    }));
+    ['dragleave','drop'].forEach(evt => zone.addEventListener(evt, (e) => {
+      e.preventDefault(); e.stopPropagation(); zone.classList.remove('drag');
+    }));
+    zone.addEventListener('drop', (e) => {
+      const file = e.dataTransfer.files && e.dataTransfer.files[0];
+      if (file) accept(file);
+    });
+
+    clearBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      state[key] = key === 'old'
+        ? { file:null, buffer:null, text:null, ext:null, version:null, versionInitialized:false }
+        : { file:null, buffer:null, text:null, ext:null };
+      nameEl.textContent = 'Drop .docx / .pdf or click to browse';
+      metaEl.textContent = '';
+      zone.classList.remove('filled');
+      clearBtn.classList.add('hidden');
+      input.value = '';
+      refreshAnalyzeButton();
+      resetResults();
+    });
+  }
+
+  wireZone('old', 'zoneOld', 'fileOld', 'nameOld', 'metaOld', 'clearOld');
+  wireZone('new', 'zoneNew', 'fileNew', 'nameNew', 'metaNew', 'clearNew');
+
+  function getExt(filename){
+    return (filename.split('.').pop() || '').toLowerCase();
+  }
+  function formatBytes(n){
+    if (n < 1024) return n + ' B';
+    if (n < 1024*1024) return (n/1024).toFixed(1) + ' KB';
+    return (n/(1024*1024)).toFixed(2) + ' MB';
+  }
+
+  const analyzeBtn = document.getElementById('analyzeBtn');
+  function refreshAnalyzeButton(){
+    analyzeBtn.disabled = !(state.old.file && state.new.file);
+  }
+  function resetResults(){
+    document.getElementById('resultsPanel').classList.add('hidden');
+    document.getElementById('downloadBtn').disabled = true;
+  }
+
+  /* ============================================================
+     CORE LOGIC 1 — TEXT EXTRACTION
+     ============================================================ */
+
+  /**
+   * DOCX text extraction.
+   * A .docx file is a zip archive. The document body text lives in
+   * word/document.xml as a sequence of <w:t> ("run text") elements
+   * scattered across many <w:r> ("run") / <w:p> ("paragraph") nodes.
+   * We just need enough text to diff, so we pull every <w:t> node's
+   * textContent and join with spaces.
+   */
+  async function extractTextDocx(arrayBuffer){
+    const zip = await JSZip.loadAsync(arrayBuffer);
+    const docXmlFile = zip.file('word/document.xml');
+    if (!docXmlFile) throw new Error('word/document.xml not found — is this a valid .docx?');
+    const xmlStr = await docXmlFile.async('string');
+    const doc = new DOMParser().parseFromString(xmlStr, 'application/xml');
+    const tNodes = doc.getElementsByTagName('w:t');
+    const parts = [];
+    for (let i = 0; i < tNodes.length; i++) parts.push(tNodes[i].textContent);
+    return parts.join(' ');
+  }
+
+  /**
+   * PDF text extraction.
+   * pdf-lib has NO built-in text-extraction API (it's a PDF creation /
+   * mutation library, not a renderer). To stay within pdf-lib + JSZip +
+   * diff-match-patch as our only dependencies, we implement a minimal
+   * PDF content-stream text extractor ourselves:
+   *
+   *   1. Walk each page's /Contents stream(s).
+   *   2. Use pdf-lib's internal `decodePDFRawStream()` helper to get the
+   *      already-decompressed (FlateDecode/LZW/etc.) raw stream bytes —
+   *      this is the same low-level decoder pdf-lib uses internally, so
+   *      we don't have to reimplement DEFLATE decompression ourselves.
+   *   3. Regex-scan the raw PDF operator stream for text-showing
+   *      operators: `(string) Tj`, `<hexstring> Tj`, and `[ ... ] TJ`.
+   *   4. Decode PDF literal-string escape sequences (\n \r \t \( \) \\
+   *      and octal \ddd) and hex strings back into characters.
+   *
+   * LIMITATION: this is a best-effort extractor. It assumes the PDF
+   * uses simple Latin-ish text encoding (as produced by most everyday
+   * exporters). PDFs with heavily subsetted / custom CID font encodings
+   * may extract as garbled or empty text — the Diff Score will still
+   * compute, but may be less meaningful for such files.
+   */
+  async function extractTextPdf(arrayBuffer){
+    const pdfDoc = await PDFLib.PDFDocument.load(arrayBuffer, { ignoreEncryption: true, updateMetadata: false });
+    const context = pdfDoc.context;
+    const pages = pdfDoc.getPages();
+    let fullText = '';
+
+    for (const page of pages){
+      const contents = page.node.Contents(); // PDFStream | PDFArray | undefined
+      const streams = [];
+      if (contents instanceof PDFLib.PDFArray){
+        for (let i = 0; i < contents.size(); i++){
+          const s = context.lookup(contents.get(i));
+          if (s) streams.push(s);
+        }
+      } else if (contents){
+        streams.push(contents);
+      }
+
+      let raw = '';
+      for (const s of streams){
+        try{
+          // decodePDFRawStream() handles FlateDecode/LZW/ASCII85/etc. and
+          // returns a Stream whose .decode() gives us the raw bytes.
+          const decoded = PDFLib.decodePDFRawStream(s).decode();
+          raw += new TextDecoder('latin1').decode(decoded) + '\n';
+        } catch(e){
+          // Some content streams may use encodings decodePDFRawStream can't
+          // handle (e.g. custom filters) — skip those, keep the rest.
+        }
+      }
+      fullText += parsePdfContentStreamText(raw) + '\n';
+    }
+    return fullText;
+  }
+
+  // Extract visible text from a raw (decompressed) PDF content stream.
+  function parsePdfContentStreamText(raw){
+    let text = '';
+
+    // (literal string) Tj  -- show text
+    const tjLiteral = /\(((?:\\.|[^()\\])*)\)\s*Tj/g;
+    let m;
+    while ((m = tjLiteral.exec(raw))) text += decodePdfLiteralString(m[1]) + ' ';
+
+    // <hex string> Tj -- show text (hex-encoded)
+    const tjHex = /<([0-9A-Fa-f\s]*)>\s*Tj/g;
+    while ((m = tjHex.exec(raw))) text += decodePdfHexString(m[1]) + ' ';
+
+    // [ (str) num (str) num ... ] TJ -- show text with individual glyph kerning
+    const tjArray = /\[((?:[^\[\]])*)\]\s*TJ/g;
+    while ((m = tjArray.exec(raw))){
+      const inner = m[1];
+      const innerLiteral = /\(((?:\\.|[^()\\])*)\)/g;
+      let mm;
+      while ((mm = innerLiteral.exec(inner))) text += decodePdfLiteralString(mm[1]);
+      text += ' ';
+    }
+
+    return text;
+  }
+
+  function decodePdfLiteralString(s){
+    let out = '';
+    for (let i = 0; i < s.length; i++){
+      const c = s[i];
+      if (c !== '\\'){ out += c; continue; }
+      const next = s[i+1];
+      if (next === 'n'){ out += '\n'; i++; }
+      else if (next === 'r'){ out += '\r'; i++; }
+      else if (next === 't'){ out += '\t'; i++; }
+      else if (next === '(' || next === ')' || next === '\\'){ out += next; i++; }
+      else if (/[0-7]/.test(next)){
+        // up to 3-digit octal escape
+        let oct = next, j = i + 2, k = 0;
+        while (k < 2 && /[0-7]/.test(s[j])){ oct += s[j]; j++; k++; }
+        out += String.fromCharCode(parseInt(oct, 8));
+        i = j - 1;
+      } else { out += next; i++; }
+    }
+    return out;
+  }
+  function decodePdfHexString(hex){
+    const clean = hex.replace(/\s+/g, '');
+    let out = '';
+    for (let i = 0; i < clean.length; i += 2) out += String.fromCharCode(parseInt(clean.substr(i, 2), 16) || 0);
+    return out;
+  }
+
+  async function extractText(ext, arrayBuffer){
+    return ext === 'docx' ? extractTextDocx(arrayBuffer) : extractTextPdf(arrayBuffer);
+  }
+
+  /* ============================================================
+     CORE LOGIC 1 (cont.) — WORD-LEVEL DIFF ENGINE
+     ============================================================
+     diff-match-patch operates on plain strings (char-by-char), not word
+     lists. The standard trick (documented by the diff-match-patch
+     project itself for line-mode diffing) is to tokenize the text,
+     map every unique token to a single unique character, diff those
+     two "encoded" strings with diff_main(), then decode the result
+     back into tokens. We apply that trick at word granularity instead
+     of line granularity.
+  */
+  function tokenize(text){
+    // Splits into alternating whitespace-run / non-whitespace-run tokens.
+    // Non-whitespace tokens are treated as "words" for the Diff Score.
+    return text.match(/\s+|\S+/g) || [];
+  }
+
+  function encodeTokens(tokens, tokenToChar, charToToken){
+    let chars = '';
+    for (const tok of tokens){
+      let code = tokenToChar.get(tok);
+      if (code === undefined){
+        code = charToToken.length;
+        charToToken.push(tok);
+        tokenToChar.set(tok, code);
+      }
+      chars += String.fromCharCode(code);
+    }
+    return chars;
+  }
+
+  /**
+   * Returns { diffScore, wordsAdded, wordsDeleted, totalWordsOld }
+   * Diff Score (%) = (words added + words deleted) / (total words in old file) * 100
+   */
+  function computeDiffScore(oldText, newText){
+    const oldTokens = tokenize(oldText);
+    const newTokens = tokenize(newText);
+
+    const tokenToChar = new Map();
+    const charToToken = [];
+    const chars1 = encodeTokens(oldTokens, tokenToChar, charToToken);
+    const chars2 = encodeTokens(newTokens, tokenToChar, charToToken);
+
+    const dmp = new diff_match_patch();
+    const diffs = dmp.diff_main(chars1, chars2, false);
+    dmp.diff_cleanupSemantic(diffs);
+
+    let wordsAdded = 0, wordsDeleted = 0;
+    const DIFF_DELETE = -1, DIFF_INSERT = 1;
+    for (const [op, chunk] of diffs){
+      if (op === 0) continue; // equal — no change
+      for (let i = 0; i < chunk.length; i++){
+        const tok = charToToken[chunk.charCodeAt(i)];
+        if (!tok || !/\S/.test(tok)) continue; // ignore whitespace-only tokens
+        if (op === DIFF_INSERT) wordsAdded++;
+        else if (op === DIFF_DELETE) wordsDeleted++;
+      }
+    }
+
+    const totalWordsOld = oldTokens.filter(t => /\S/.test(t)).length;
+    let diffScore;
+    if (totalWordsOld === 0){
+      diffScore = (wordsAdded + wordsDeleted) === 0 ? 0 : 100;
+    } else {
+      diffScore = ((wordsAdded + wordsDeleted) / totalWordsOld) * 100;
+    }
+    return { diffScore, wordsAdded, wordsDeleted, totalWordsOld };
+  }
+
+  /* ============================================================
+     CORE LOGIC 2 — SEMANTIC VERSIONING RULES
+     ============================================================ */
+  function bumpVersion(version, type){
+    const parts = version.split('.').map(n => parseInt(n, 10) || 0);
+    let [maj, min, pat] = [parts[0]||0, parts[1]||0, parts[2]||0];
+    if (type === 'major'){ maj += 1; min = 0; pat = 0; }
+    else if (type === 'minor'){ min += 1; pat = 0; }
+    else if (type === 'patch'){ pat += 1; }
+    return `${maj}.${min}.${pat}`;
+  }
+
+  /**
+   * Decides the bump type from the Diff Score + the size-change failsafe.
+   * Returns one of: 'patch' | 'minor' | 'major' | null (null = no changes at all)
+   */
+  function decideBumpType(diffScore, sizesEqual){
+    if (diffScore === 0){
+      if (sizesEqual) return null;               // No Changes
+      return 'minor';                             // Formatting Failsafe
+    }
+    if (diffScore > 0 && diffScore <= 5) return 'patch';
+    if (diffScore > 5 && diffScore <= 30) return 'minor';
+    return 'major'; // > 30 (up to 100)
+  }
+
+  /* ============================================================
+     CORE LOGIC 3 — METADATA EXTRACTION & INJECTION
+     ============================================================ */
+  const TRACKER_KEY = 'App-Tracker-Version';
+
+  // ---- DOCX: docProps/custom.xml handling ----
+  //
+  // Word documents store user-defined metadata as "custom document
+  // properties" in a dedicated zip part: docProps/custom.xml. That part
+  // must ALSO be:
+  //   (a) declared in [Content_Types].xml (so Word knows how to open it), and
+  //   (b) linked from the package's root relationships file _rels/.rels
+  //       via a relationship of type ".../relationships/custom-properties".
+  // If the .docx has never had a custom property before, none of these
+  // three pieces exist yet, so we create all three. If they DO exist, we
+  // parse the existing XML and either update our property in place or
+  // append a new <property> node with the next free `pid` (property ID;
+  // pid=1 is reserved by the OOXML spec, so real custom properties start
+  // at pid=2).
+
+  const NS_CUSTOM_PROPS = 'http://schemas.openxmlformats.org/officeDocument/2006/custom-properties';
+  const NS_VT = 'http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes';
+  const CUSTOM_PROPS_RELATIONSHIP_TYPE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties';
+  const CUSTOM_PROPS_CONTENT_TYPE = 'application/vnd.openxmlformats-officedocument.custom-properties+xml';
+
+  async function readDocxTrackerVersion(arrayBuffer){
+    const zip = await JSZip.loadAsync(arrayBuffer);
+    const file = zip.file('docProps/custom.xml');
+    if (!file) return null;
+    const xmlStr = await file.async('string');
+    const doc = new DOMParser().parseFromString(xmlStr, 'application/xml');
+    const props = Array.from(doc.getElementsByTagName('property'));
+    for (const p of props){
+      if (p.getAttribute('name') === TRACKER_KEY){
+        const vt = p.getElementsByTagName('vt:lpwstr')[0];
+        return vt ? vt.textContent.trim() : null;
+      }
+    }
+    return null;
+  }
+
+  async function injectDocxTrackerVersion(arrayBuffer, version){
+    const zip = await JSZip.loadAsync(arrayBuffer);
+    const parser = new DOMParser();
+    const serializer = new XMLSerializer();
+    const customPath = 'docProps/custom.xml';
+    const existingFile = zip.file(customPath);
+    let doc, maxPid = 1, found = false;
+
+    if (existingFile){
+      const xmlStr = await existingFile.async('string');
+      doc = parser.parseFromString(xmlStr, 'application/xml');
+      const props = Array.from(doc.getElementsByTagName('property'));
+      for (const p of props){
+        const pid = parseInt(p.getAttribute('pid') || '1', 10);
+        if (pid > maxPid) maxPid = pid;
+        if (p.getAttribute('name') === TRACKER_KEY){
+          found = true;
+          let vt = p.getElementsByTagName('vt:lpwstr')[0];
+          if (!vt){
+            vt = doc.createElementNS(NS_VT, 'vt:lpwstr');
+            p.appendChild(vt);
+          }
+          vt.textContent = version;
+        }
+      }
+    } else {
+      const xmlStr = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n` +
+        `<Properties xmlns="${NS_CUSTOM_PROPS}" xmlns:vt="${NS_VT}"></Properties>`;
+      doc = parser.parseFromString(xmlStr, 'application/xml');
+    }
+
+    if (!found){
+      const prop = doc.createElementNS(NS_CUSTOM_PROPS, 'property');
+      prop.setAttribute('fmtid', '{D5CDD505-2E9C-101B-9397-08002B2CF9AE}'); // standard custom-props fmtid
+      prop.setAttribute('pid', String(maxPid + 1));
+      prop.setAttribute('name', TRACKER_KEY);
+      const vt = doc.createElementNS(NS_VT, 'vt:lpwstr');
+      vt.textContent = version;
+      prop.appendChild(vt);
+      doc.documentElement.appendChild(prop);
+    }
+
+    zip.file(customPath, serializer.serializeToString(doc));
+
+    if (!existingFile){
+      // Register the new part in [Content_Types].xml
+      const ctPath = '[Content_Types].xml';
+      const ctFile = zip.file(ctPath);
+      if (ctFile){
+        let ctStr = await ctFile.async('string');
+        if (!ctStr.includes('docProps/custom.xml')){
+          const overrideTag = `<Override PartName="/docProps/custom.xml" ContentType="${CUSTOM_PROPS_CONTENT_TYPE}"/>`;
+          ctStr = ctStr.replace('</Types>', overrideTag + '</Types>');
+          zip.file(ctPath, ctStr);
+        }
+      }
+      // Link it from the root relationships file
+      const relsPath = '_rels/.rels';
+      const relsFile = zip.file(relsPath);
+      if (relsFile){
+        let relsStr = await relsFile.async('string');
+        if (!relsStr.includes('docProps/custom.xml')){
+          const ids = Array.from(relsStr.matchAll(/Id="rId(\d+)"/g)).map(m => parseInt(m[1], 10));
+          const nextId = (ids.length ? Math.max(...ids) : 0) + 1;
+          const relTag = `<Relationship Id="rId${nextId}" Type="${CUSTOM_PROPS_RELATIONSHIP_TYPE}" Target="docProps/custom.xml"/>`;
+          relsStr = relsStr.replace('</Relationships>', relTag + '</Relationships>');
+          zip.file(relsPath, relsStr);
+        }
+      }
+    }
+
+    return zip.generateAsync({
+      type: 'blob',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    });
+  }
+
+  // ---- PDF: Info dictionary custom key handling ----
+  //
+  // pdf-lib only exposes public setters/getters for the STANDARD Info
+  // dictionary fields (Title, Author, Subject, Keywords, Producer,
+  // Creator, dates). There is no public API for arbitrary custom keys.
+  // To store our own "App-Tracker-Version" key we drop to pdf-lib's
+  // low-level object model:
+  //   - `pdfDoc.context.trailerInfo.Info` is the (possibly indirect)
+  //     reference to the Info dictionary.
+  //   - `pdfDoc.getInfoDict()` is the same helper pdf-lib's own
+  //     setTitle()/setAuthor()/etc. use internally to fetch-or-create
+  //     that dictionary. It's marked `private` in pdf-lib's TypeScript
+  //     source, but TypeScript's `private` is compile-time only — the
+  //     shipped JS still exposes it as a normal method, and using it is
+  //     the only way to read/write a non-standard Info key with pdf-lib.
+  //   - We then just do `PDFDict.set(PDFName, PDFString)`, exactly like
+  //     pdf-lib's built-in setters do.
+
+  async function readPdfTrackerVersion(arrayBuffer){
+    try{
+      const pdfDoc = await PDFLib.PDFDocument.load(arrayBuffer, { ignoreEncryption: true, updateMetadata: false });
+      const infoRef = pdfDoc.context.trailerInfo.Info;
+      if (!infoRef) return null;
+      const infoDict = pdfDoc.context.lookup(infoRef, PDFLib.PDFDict);
+      const val = infoDict.lookup(PDFLib.PDFName.of(TRACKER_KEY));
+      if (val && typeof val.decodeText === 'function') return val.decodeText().trim();
+      return null;
+    } catch(e){
+      log(`Could not read PDF metadata (${e.message}) — treating as unversioned.`, 'warn');
+      return null;
+    }
+  }
+
+  async function injectPdfTrackerVersion(arrayBuffer, version){
+    const pdfDoc = await PDFLib.PDFDocument.load(arrayBuffer, { ignoreEncryption: true });
+    // See comment block above: getInfoDict() is pdf-lib's internal
+    // fetch-or-create helper for the Info dictionary.
+    const infoDict = pdfDoc.getInfoDict();
+    infoDict.set(PDFLib.PDFName.of(TRACKER_KEY), PDFLib.PDFString.of(version));
+    const bytes = await pdfDoc.save();
+    return new Blob([bytes], { type: 'application/pdf' });
+  }
+
+  async function readTrackerVersion(ext, arrayBuffer){
+    return ext === 'docx' ? readDocxTrackerVersion(arrayBuffer) : readPdfTrackerVersion(arrayBuffer);
+  }
+  async function injectTrackerVersion(ext, arrayBuffer, version){
+    return ext === 'docx' ? injectDocxTrackerVersion(arrayBuffer, version) : injectPdfTrackerVersion(arrayBuffer, version);
+  }
+
+  /* ============================================================
+     ANALYZE BUTTON
+     ============================================================ */
+  analyzeBtn.addEventListener('click', async () => {
+    analyzeBtn.disabled = true;
+    analyzeBtn.textContent = 'Analyzing…';
+    try{
+      log('Reading files into memory…');
+      state.old.buffer = await state.old.file.arrayBuffer();
+      state.new.buffer = await state.new.file.arrayBuffer();
+
+      log(`Extracting text from Old Version (${state.old.ext.toUpperCase()})…`);
+      state.old.text = await extractText(state.old.ext, state.old.buffer);
+      log(`Extracting text from New Version (${state.new.ext.toUpperCase()})…`);
+      state.new.text = await extractText(state.new.ext, state.new.buffer);
+
+      log('Reading baseline version metadata from Old Version…');
+      const detected = await readTrackerVersion(state.old.ext, state.old.buffer);
+      if (detected){
+        state.old.version = detected;
+        state.old.versionInitialized = false;
+        log(`Found existing tracker version: v${detected}`, 'ok');
+      } else {
+        state.old.version = '1.0.0';
+        state.old.versionInitialized = true;
+        log('No tracker metadata found on Old Version — initializing baseline as v1.0.0.', 'warn');
+      }
+
+      log('Computing word-level diff…');
+      const { diffScore, wordsAdded, wordsDeleted, totalWordsOld } = computeDiffScore(state.old.text, state.new.text);
+      state.diffScore = diffScore;
+      state.sizesEqual = state.old.file.size === state.new.file.size;
+      log(`Diff Score: ${diffScore.toFixed(2)}% (+${wordsAdded} / -${wordsDeleted} words, ${totalWordsOld} words in baseline)`);
+
+      state.autoBump = decideBumpType(diffScore, state.sizesEqual);
+      state.identical = state.autoBump === null;
+
+      if (state.identical){
+        log('Diff Score is 0% and file sizes match exactly — these files appear to be identical.', 'warn');
+      } else if (diffScore === 0 && !state.sizesEqual){
+        log('Diff Score is 0% but file size differs — treating as formatting-only change (Minor bump).', 'warn');
+      }
+
+      state.override = 'auto';
+      document.querySelectorAll('#overrideGroup .pill').forEach(p => p.classList.remove('active'));
+      document.querySelector('#overrideGroup .pill[data-bump="auto"]').classList.add('active');
+
+      renderResults();
+      log('Analysis complete.', 'ok');
+    } catch(err){
+      console.error(err);
+      log(`Analysis failed: ${err.message}`, 'err');
+    } finally {
+      analyzeBtn.disabled = false;
+      analyzeBtn.textContent = 'Analyze Files';
+    }
+  });
+
+  /* ============================================================
+     RESULTS RENDERING + MANUAL OVERRIDE
+     ============================================================ */
+  function effectiveBumpType(){
+    return state.override === 'auto' ? state.autoBump : state.override;
+  }
+
+  function renderResults(){
+    document.getElementById('resultsPanel').classList.remove('hidden');
+
+    const oldVersionOut = document.getElementById('oldVersionOut');
+    oldVersionOut.textContent = `v${state.old.version}`;
+    document.getElementById('oldVersionNote').textContent = state.old.versionInitialized
+      ? 'No prior metadata — initialized'
+      : 'Read from custom metadata';
+
+    document.getElementById('diffScoreOut').textContent = `${state.diffScore.toFixed(2)}%`;
+    document.getElementById('diffScoreNote').textContent = state.sizesEqual
+      ? 'File sizes match'
+      : 'File sizes differ';
+
+    updateSuggestedVersion();
+  }
+
+  function updateSuggestedVersion(){
+    const bumpType = effectiveBumpType();
+    const suggestedOut = document.getElementById('suggestedVersionOut');
+    const suggestedNote = document.getElementById('suggestedVersionNote');
+    const downloadBtn = document.getElementById('downloadBtn');
+
+    if (bumpType === null){
+      state.suggestedVersion = state.old.version;
+      suggestedOut.textContent = `v${state.old.version}`;
+      suggestedNote.textContent = 'No changes detected — nothing to version';
+      downloadBtn.disabled = true;
+      return;
+    }
+
+    state.suggestedVersion = bumpVersion(state.old.version, bumpType);
+    suggestedOut.textContent = `v${state.suggestedVersion}`;
+    suggestedNote.textContent = state.override === 'auto'
+      ? `Auto-suggested: ${bumpType.toUpperCase()} bump`
+      : `Manual override: ${bumpType.toUpperCase()} bump`;
+    downloadBtn.disabled = false;
+  }
+
+  document.querySelectorAll('#overrideGroup .pill').forEach(pill => {
+    pill.addEventListener('click', () => {
+      document.querySelectorAll('#overrideGroup .pill').forEach(p => p.classList.remove('active'));
+      pill.classList.add('active');
+      state.override = pill.getAttribute('data-bump');
+      updateSuggestedVersion();
+      log(`Override set to: ${state.override.toUpperCase()}`);
+    });
+  });
+
+  /* ============================================================
+     DOWNLOAD — inject metadata, rename, save
+     ============================================================ */
+  document.getElementById('downloadBtn').addEventListener('click', async () => {
+    const btn = document.getElementById('downloadBtn');
+    btn.disabled = true;
+    btn.textContent = 'Injecting Metadata…';
+    try{
+      const version = state.suggestedVersion;
+      log(`Injecting App-Tracker-Version = ${version} into New Version (${state.new.ext.toUpperCase()})…`);
+      const blob = await injectTrackerVersion(state.new.ext, state.new.buffer, version);
+
+      // Build the output filename: original base name + new version.
+      // Strip a trailing "-vX.Y.Z" if the file was already suffixed that
+      // way, so re-running the tool doesn't stack suffixes.
+      let base = state.new.file.name.replace(/\.[^./\\]+$/, '');
+      base = base.replace(/-v\d+\.\d+\.\d+$/i, '');
+      const outName = `${base}-v${version}.${state.new.ext}`;
+
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = outName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+
+      log(`Downloaded "${outName}".`, 'ok');
+    } catch(err){
+      console.error(err);
+      log(`Download failed: ${err.message}`, 'err');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Inject Metadata & Download';
+    }
+  });
+
+})();
+</script>
+</body>
+</html>
